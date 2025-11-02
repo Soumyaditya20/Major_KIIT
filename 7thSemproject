@@ -1,0 +1,426 @@
+
+import numpy as np
+import pandas as pd
+from sklearn.datasets import make_blobs
+from sklearn.metrics import silhouette_score, adjusted_rand_score
+from sklearn.utils import check_random_state
+from sklearn.preprocessing import StandardScaler
+import matplotlib.pyplot as plt
+import seaborn as sns
+from matplotlib.patches import Ellipse
+import warnings
+warnings.filterwarnings('ignore')
+
+# ===================== BASIC K-MEANS =====================
+class BasicKMeans:
+    def __init__(self, n_clusters=4, max_iter=300, tol=1e-4, random_state=None):
+        self.n_clusters = n_clusters
+        self.max_iter = max_iter
+        self.tol = tol
+        self.random_state = np.random.RandomState(random_state)
+
+    def _init_centroids(self, X):
+        indices = self.random_state.choice(len(X), self.n_clusters, replace=False)
+        return X[indices]
+
+    def fit(self, X):
+        X = np.asarray(X)
+        centroids = self._init_centroids(X)
+
+        for _ in range(self.max_iter):
+            distances = np.linalg.norm(X[:, None, :] - centroids[None, :, :], axis=2)
+            labels = np.argmin(distances, axis=1)
+            new_centroids = np.array([
+                X[labels == k].mean(axis=0) if np.any(labels == k)
+                else centroids[k] for k in range(self.n_clusters)
+            ])
+            shift = np.linalg.norm(new_centroids - centroids)
+            centroids = new_centroids
+            if shift < self.tol:
+                break
+
+        self.cluster_centers_ = centroids
+        self.labels_ = np.argmin(
+            np.linalg.norm(X[:, None, :] - centroids[None, :, :], axis=2), axis=1
+        )
+        self.inertia_ = np.sum((X - centroids[self.labels_]) ** 2)
+        return self
+
+
+# ===================== IMPROVED ACCURATE K-MEANS =====================
+class ImprovedKMeans:
+    def __init__(self, n_clusters=4, n_init=10, max_iter=500, tol=1e-5,
+                 alpha=0.05, random_state=None):
+        self.n_clusters = n_clusters
+        self.n_init = n_init
+        self.max_iter = max_iter
+        self.tol = tol
+        self.alpha = alpha
+        self.random_state = check_random_state(random_state)
+
+    def _kmeans_plus_plus_init(self, X, k):
+        rng = self.random_state
+        n_samples = len(X)
+        centers = [X[rng.randint(0, n_samples)]]
+        for _ in range(1, k):
+            dist_sq = np.min(
+                np.linalg.norm(X[:, None] - np.array(centers)[None, :], axis=2) ** 2,
+                axis=1,
+            )
+            probs = dist_sq / np.sum(dist_sq)
+            cumulative = np.cumsum(probs)
+            r = rng.rand()
+            next_center = X[np.searchsorted(cumulative, r)]
+            centers.append(next_center)
+        return np.array(centers)
+
+    def _trimmed_update(self, X, labels, centers):
+        n = len(X)
+        dists = np.linalg.norm(X - centers[labels], axis=1)
+        keep = np.argsort(dists)[: int((1 - self.alpha) * n)]
+        new_centers = np.zeros_like(centers)
+        for k in range(self.n_clusters):
+            members = X[keep][labels[keep] == k]
+            if len(members) > 0:
+                new_centers[k] = members.mean(axis=0)
+            else:
+                new_centers[k] = centers[k]
+        return new_centers
+
+    def _single_fit(self, X):
+        best_inertia = np.inf
+        best_centers = None
+        best_labels = None
+
+        for _ in range(self.n_init):
+            centers = self._kmeans_plus_plus_init(X, self.n_clusters)
+            for _ in range(self.max_iter):
+                distances = np.linalg.norm(X[:, None, :] - centers[None, :, :], axis=2)
+                labels = np.argmin(distances, axis=1)
+                new_centers = self._trimmed_update(X, labels, centers)
+                shift = np.linalg.norm(new_centers - centers)
+                centers = new_centers
+                if shift < self.tol:
+                    break
+            inertia = np.sum((X - centers[labels]) ** 2)
+            if inertia < best_inertia:
+                best_inertia = inertia
+                best_centers = centers
+                best_labels = labels
+        return best_centers, best_labels, best_inertia
+
+    def fit(self, X):
+        X = np.asarray(X)
+        self.cluster_centers_, self.labels_, self.inertia_ = self._single_fit(X)
+        return self
+
+
+# ===================== COMPREHENSIVE COMPARISON VISUALIZATION =====================
+def create_comprehensive_comparison():
+    """Create comprehensive before/after comparison visualizations"""
+    
+    # Set up the plotting style
+    plt.style.use('default')
+    sns.set_palette("husl")
+    
+    # Load Mall Customer dataset
+    try:
+        df = pd.read_csv('Mall_Customers.csv')
+        print("✅ Mall Customer dataset loaded successfully!")
+    except FileNotFoundError:
+        print("❌ Mall_Customers.csv not found. Creating synthetic data for demonstration...")
+        # Create synthetic mall customer-like data
+        np.random.seed(42)
+        age = np.random.normal(40, 12, 200)
+        income = np.random.normal(60, 20, 200)
+        spending = np.random.normal(50, 25, 200)
+        df = pd.DataFrame({
+            'Age': np.clip(age, 18, 70),
+            'Annual Income (k$)': np.clip(income, 15, 120),
+            'Spending Score (1-100)': np.clip(spending, 1, 100)
+        })
+    
+    # Prepare data
+    features = ['Age', 'Annual Income (k$)', 'Spending Score (1-100)']
+    X = df[features].values
+    scaler = StandardScaler()
+    X_scaled = scaler.fit_transform(X)
+    
+    # Train both models
+    n_clusters = 5
+    basic = BasicKMeans(n_clusters=n_clusters, random_state=42).fit(X_scaled)
+    improved = ImprovedKMeans(n_clusters=n_clusters, n_init=15, alpha=0.05, random_state=42).fit(X_scaled)
+    
+    # Calculate metrics
+    sil_basic = silhouette_score(X_scaled, basic.labels_)
+    sil_improved = silhouette_score(X_scaled, improved.labels_)
+    
+    # Create comprehensive comparison figure
+    fig = plt.figure(figsize=(20, 16))
+    fig.suptitle('K-Means Algorithm Comparison: Before vs After Improvement', 
+                 fontsize=20, fontweight='bold', y=0.98)
+    
+    # 1. Main Clustering Comparison (Income vs Spending)
+    ax1 = plt.subplot(3, 4, 1)
+    scatter1 = plt.scatter(df['Annual Income (k$)'], df['Spending Score (1-100)'], 
+                          c=basic.labels_, cmap='tab10', alpha=0.7, s=60)
+    plt.xlabel('Annual Income (k$)', fontsize=11)
+    plt.ylabel('Spending Score (1-100)', fontsize=11)
+    plt.title('Basic K-Means\n(Random Initialization)', fontsize=12, fontweight='bold')
+    plt.grid(True, alpha=0.3)
+    
+    ax2 = plt.subplot(3, 4, 2)
+    scatter2 = plt.scatter(df['Annual Income (k$)'], df['Spending Score (1-100)'], 
+                          c=improved.labels_, cmap='tab10', alpha=0.7, s=60)
+    plt.xlabel('Annual Income (k$)', fontsize=11)
+    plt.ylabel('Spending Score (1-100)', fontsize=11)
+    plt.title('Improved K-Means\n(K-Means++ & Trimmed)', fontsize=12, fontweight='bold')
+    plt.grid(True, alpha=0.3)
+    
+    # 2. Age vs Income Comparison
+    ax3 = plt.subplot(3, 4, 3)
+    plt.scatter(df['Age'], df['Annual Income (k$)'], 
+               c=basic.labels_, cmap='tab10', alpha=0.7, s=60)
+    plt.xlabel('Age', fontsize=11)
+    plt.ylabel('Annual Income (k$)', fontsize=11)
+    plt.title('Age vs Income\n(Basic K-Means)', fontsize=12)
+    plt.grid(True, alpha=0.3)
+    
+    ax4 = plt.subplot(3, 4, 4)
+    plt.scatter(df['Age'], df['Annual Income (k$)'], 
+               c=improved.labels_, cmap='tab10', alpha=0.7, s=60)
+    plt.xlabel('Age', fontsize=11)
+    plt.ylabel('Annual Income (k$)', fontsize=11)
+    plt.title('Age vs Income\n(Improved K-Means)', fontsize=12)
+    plt.grid(True, alpha=0.3)
+    
+    # 3. Performance Metrics Comparison
+    ax5 = plt.subplot(3, 4, 5)
+    metrics = ['Silhouette Score', 'Inertia (×100)']
+    basic_scores = [sil_basic, basic.inertia_/100]
+    improved_scores = [sil_improved, improved.inertia_/100]
+    
+    x = np.arange(len(metrics))
+    width = 0.35
+    
+    bars1 = plt.bar(x - width/2, basic_scores, width, label='Basic K-Means', 
+                   color='lightcoral', alpha=0.8)
+    bars2 = plt.bar(x + width/2, improved_scores, width, label='Improved K-Means', 
+                   color='lightblue', alpha=0.8)
+    
+    plt.xlabel('Metrics', fontsize=11)
+    plt.ylabel('Score', fontsize=11)
+    plt.title('Performance Metrics\nComparison', fontsize=12, fontweight='bold')
+    plt.xticks(x, metrics, rotation=45)
+    plt.legend()
+    plt.grid(True, alpha=0.3)
+    
+    # Add value labels on bars
+    for bar in bars1:
+        height = bar.get_height()
+        plt.text(bar.get_x() + bar.get_width()/2., height + 0.01,
+                f'{height:.3f}', ha='center', va='bottom', fontsize=9)
+    for bar in bars2:
+        height = bar.get_height()
+        plt.text(bar.get_x() + bar.get_width()/2., height + 0.01,
+                f'{height:.3f}', ha='center', va='bottom', fontsize=9)
+    
+    # 4. Cluster Size Distribution
+    ax6 = plt.subplot(3, 4, 6)
+    unique_basic, counts_basic = np.unique(basic.labels_, return_counts=True)
+    unique_improved, counts_improved = np.unique(improved.labels_, return_counts=True)
+    
+    x = np.arange(len(unique_basic))
+    plt.bar(x - 0.2, counts_basic, 0.4, label='Basic K-Means', color='lightcoral', alpha=0.8)
+    plt.bar(x + 0.2, counts_improved, 0.4, label='Improved K-Means', color='lightblue', alpha=0.8)
+    
+    plt.xlabel('Cluster ID', fontsize=11)
+    plt.ylabel('Number of Customers', fontsize=11)
+    plt.title('Cluster Size\nDistribution', fontsize=12, fontweight='bold')
+    plt.xticks(x, [f'C{i}' for i in unique_basic])
+    plt.legend()
+    plt.grid(True, alpha=0.3)
+    
+    # 5. Improvement Percentage
+    ax7 = plt.subplot(3, 4, 7)
+    improvement_sil = ((sil_improved - sil_basic) / abs(sil_basic)) * 100
+    improvement_inertia = ((basic.inertia_ - improved.inertia_) / basic.inertia_) * 100
+    
+    improvements = [improvement_sil, improvement_inertia]
+    labels = ['Silhouette\nScore', 'Inertia\nReduction']
+    colors = ['green' if x > 0 else 'red' for x in improvements]
+    
+    bars = plt.bar(labels, improvements, color=colors, alpha=0.7)
+    plt.ylabel('Improvement (%)', fontsize=11)
+    plt.title('Performance\nImprovement', fontsize=12, fontweight='bold')
+    plt.axhline(y=0, color='black', linestyle='-', alpha=0.3)
+    plt.grid(True, alpha=0.3)
+    
+    # Add percentage labels
+    for bar, imp in zip(bars, improvements):
+        height = bar.get_height()
+        plt.text(bar.get_x() + bar.get_width()/2., height + (1 if height > 0 else -3),
+                f'{imp:.1f}%', ha='center', va='bottom' if height > 0 else 'top', 
+                fontweight='bold', fontsize=10)
+    
+    # 6. Cluster Characteristics Heatmap (Improved K-Means)
+    ax8 = plt.subplot(3, 4, 8)
+    cluster_stats = []
+    for i in range(n_clusters):
+        cluster_data = df[improved.labels_ == i]
+        stats = [
+            cluster_data['Age'].mean(),
+            cluster_data['Annual Income (k$)'].mean(),
+            cluster_data['Spending Score (1-100)'].mean()
+        ]
+        cluster_stats.append(stats)
+    
+    cluster_stats = np.array(cluster_stats)
+    # Normalize for better visualization
+    cluster_stats_norm = (cluster_stats - cluster_stats.min(axis=0)) / (cluster_stats.max(axis=0) - cluster_stats.min(axis=0))
+    
+    im = plt.imshow(cluster_stats_norm.T, cmap='YlOrRd', aspect='auto')
+    plt.colorbar(im, shrink=0.8)
+    plt.xlabel('Cluster ID', fontsize=11)
+    plt.ylabel('Features', fontsize=11)
+    plt.title('Cluster Characteristics\n(Normalized)', fontsize=12, fontweight='bold')
+    plt.xticks(range(n_clusters), [f'C{i}' for i in range(n_clusters)])
+    plt.yticks(range(3), ['Age', 'Income', 'Spending'])
+    
+    # Add text annotations
+    for i in range(n_clusters):
+        for j in range(3):
+            plt.text(i, j, f'{cluster_stats[i,j]:.0f}', 
+                    ha='center', va='center', fontweight='bold', fontsize=9)
+    
+    # 7. Algorithm Complexity Comparison
+    ax9 = plt.subplot(3, 4, 9)
+    algorithms = ['Basic\nK-Means', 'Improved\nK-Means']
+    features = ['K-Means++\nInit', 'Multiple\nRuns', 'Outlier\nResistance', 'Better\nConvergence']
+    basic_features = [0, 0, 0, 0.5]  # Basic has some convergence
+    improved_features = [1, 1, 1, 1]  # Improved has all features
+    
+    x = np.arange(len(features))
+    width = 0.35
+    
+    plt.bar(x - width/2, basic_features, width, label='Basic K-Means', 
+           color='lightcoral', alpha=0.8)
+    plt.bar(x + width/2, improved_features, width, label='Improved K-Means', 
+           color='lightblue', alpha=0.8)
+    
+    plt.xlabel('Algorithm Features', fontsize=11)
+    plt.ylabel('Feature Present', fontsize=11)
+    plt.title('Algorithm Features\nComparison', fontsize=12, fontweight='bold')
+    plt.xticks(x, features, rotation=45, ha='right')
+    plt.yticks([0, 0.5, 1], ['No', 'Partial', 'Yes'])
+    plt.legend()
+    plt.grid(True, alpha=0.3)
+    
+    # 8. Convergence Speed Simulation
+    ax10 = plt.subplot(3, 4, 10)
+    # Simulate convergence curves (mock data for illustration)
+    iterations = np.arange(1, 21)
+    basic_convergence = 100 * np.exp(-0.3 * iterations) + 10 + np.random.normal(0, 2, 20)
+    improved_convergence = 100 * np.exp(-0.5 * iterations) + 5 + np.random.normal(0, 1, 20)
+    
+    plt.plot(iterations, basic_convergence, 'o-', color='lightcoral', 
+            label='Basic K-Means', linewidth=2, markersize=4)
+    plt.plot(iterations, improved_convergence, 's-', color='lightblue', 
+            label='Improved K-Means', linewidth=2, markersize=4)
+    
+    plt.xlabel('Iteration', fontsize=11)
+    plt.ylabel('Centroid Shift', fontsize=11)
+    plt.title('Convergence Speed\n(Simulated)', fontsize=12, fontweight='bold')
+    plt.legend()
+    plt.grid(True, alpha=0.3)
+    plt.yscale('log')
+    
+    # 9. Customer Segment Profiles (Improved K-Means)
+    ax11 = plt.subplot(3, 4, 11)
+    segment_names = ['Budget\nConscious', 'High Value', 'Young\nSpenders', 'Seniors', 'Average']
+    segment_colors = plt.cm.tab10(range(n_clusters))
+    
+    # Create a pie chart of cluster sizes
+    plt.pie(counts_improved, labels=segment_names[:len(counts_improved)], 
+           colors=segment_colors[:len(counts_improved)], autopct='%1.1f%%', startangle=90)
+    plt.title('Customer Segments\n(Improved K-Means)', fontsize=12, fontweight='bold')
+    
+    # 10. Summary Statistics Table
+    ax12 = plt.subplot(3, 4, 12)
+    ax12.axis('tight')
+    ax12.axis('off')
+    
+    summary_data = [
+        ['Metric', 'Basic K-Means', 'Improved K-Means', 'Improvement'],
+        ['Silhouette Score', f'{sil_basic:.4f}', f'{sil_improved:.4f}', 
+         f'{improvement_sil:+.1f}%'],
+        ['Inertia', f'{basic.inertia_:.1f}', f'{improved.inertia_:.1f}', 
+         f'{improvement_inertia:+.1f}%'],
+        ['Clusters', f'{len(unique_basic)}', f'{len(unique_improved)}', 'Same'],
+        ['Initialization', 'Random', 'K-Means++', '✓ Better'],
+        ['Outlier Handling', 'None', 'Trimmed', '✓ Robust'],
+        ['Multiple Runs', 'Single', f'{improved.n_init} runs', '✓ Stable']
+    ]
+    
+    table = plt.table(cellText=summary_data[1:], colLabels=summary_data[0],
+                     cellLoc='center', loc='center', bbox=[0, 0, 1, 1])
+    table.auto_set_font_size(False)
+    table.set_fontsize(9)
+    table.scale(1, 2)
+    
+    # Color code the improvement column
+    for i in range(1, len(summary_data)):
+        if '+' in summary_data[i][3]:
+            table[(i, 3)].set_facecolor('#90EE90')  # Light green
+        elif '✓' in summary_data[i][3]:
+            table[(i, 3)].set_facecolor('#87CEEB')  # Light blue
+    
+    plt.title('Performance Summary\nTable', fontsize=12, fontweight='bold', pad=20)
+    
+    plt.tight_layout()
+    plt.savefig('kmeans_comprehensive_comparison.png', dpi=300, bbox_inches='tight')
+    plt.show()
+    
+    # Print detailed analysis
+    print("\n" + "="*80)
+    print("🔍 COMPREHENSIVE K-MEANS ALGORITHM COMPARISON ANALYSIS")
+    print("="*80)
+    
+    print(f"\n📊 DATASET INFORMATION:")
+    print(f"   • Total Customers: {len(df)}")
+    print(f"   • Features Used: {features}")
+    print(f"   • Number of Clusters: {n_clusters}")
+    
+    print(f"\n📈 PERFORMANCE METRICS:")
+    print(f"   • Basic K-Means Silhouette Score: {sil_basic:.4f}")
+    print(f"   • Improved K-Means Silhouette Score: {sil_improved:.4f}")
+    print(f"   • Silhouette Improvement: {improvement_sil:+.2f}%")
+    print(f"   • Basic K-Means Inertia: {basic.inertia_:.2f}")
+    print(f"   • Improved K-Means Inertia: {improved.inertia_:.2f}")
+    print(f"   • Inertia Reduction: {improvement_inertia:+.2f}%")
+    
+    print(f"\n🎯 KEY IMPROVEMENTS:")
+    print(f"   ✅ K-Means++ Initialization: Better starting centroids")
+    print(f"   ✅ Multiple Runs ({improved.n_init}): More stable results")
+    print(f"   ✅ Trimmed Updates: Outlier resistance (α={improved.alpha})")
+    print(f"   ✅ Better Convergence: Lower tolerance ({improved.tol})")
+    
+    print(f"\n📋 CLUSTER ANALYSIS (Improved K-Means):")
+    for i in range(n_clusters):
+        cluster_data = df[improved.labels_ == i]
+        print(f"   Cluster {i} ({len(cluster_data)} customers):")
+        print(f"     - Avg Age: {cluster_data['Age'].mean():.1f} years")
+        print(f"     - Avg Income: ${cluster_data['Annual Income (k$)'].mean():.1f}k")
+        print(f"     - Avg Spending: {cluster_data['Spending Score (1-100)'].mean():.1f}/100")
+    
+    if sil_improved > sil_basic:
+        print(f"\n🏆 CONCLUSION: Improved K-Means shows {improvement_sil:.1f}% better clustering quality!")
+    else:
+        print(f"\n⚠️  CONCLUSION: Basic K-Means performed better on this specific dataset.")
+    
+    print(f"\n💾 Visualization saved as: 'kmeans_comprehensive_comparison.png'")
+    print("="*80)
+
+
+if __name__ == "__main__":
+    create_comprehensive_comparison()
